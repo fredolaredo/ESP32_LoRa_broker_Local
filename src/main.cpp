@@ -574,11 +574,12 @@ bool sendInfluxDB3(JsonDocument& doc) {
     else if (p.value().is<bool>()) {
       influxData += String(key) + "=" + (p.value().as<bool>() ? "true" : "false");
     }
+    else if (p.value().is<int>()) {
+      // tester int AVANT float : en ArduinoJson 7, is<float>() est vrai pour les entiers
+      influxData += String(key) + "=" + String(p.value().as<int>()) + "i";
+    }
     else if (p.value().is<float>()) {
       influxData += String(key) + "=" + String(p.value().as<float>(), 4);
-    }
-    else if (p.value().is<int>()) {
-      influxData += String(key) + "=" + String(p.value().as<int>()) + "i";
     }
     // les autres types (null, array, object) sont ignorés
   }
@@ -609,6 +610,11 @@ bool sendInfluxDB3(JsonDocument& doc) {
   if (httpResponseCode > 0) {
 #ifdef DEBUG
     Serial.printf("InfluxDB3 HTTP Response: %d\n", httpResponseCode);
+    if (httpResponseCode != 204) {
+      String respBody = http.getString();
+      Serial.print("InfluxDB3 error body: ");
+      Serial.println(respBody);
+    }
 #endif
     if (httpResponseCode != 204) retval = false;
   } else {
