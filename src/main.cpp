@@ -5,23 +5,32 @@
 #include <time.h>
 #include <HTTPClient.h>
 #include <esp_task_wdt.h>
+#include <LittleFS.h>
+#include <NTPClient.h>
+#include <WiFiUdp.h>
 
 #define DEBUG
-//#define OLED_TEST_MODE  // Décommenter pour le test OLED bloquant au démarrage
+//#define OLED_TEST_MODE        // Décommenter pour le test OLED au démarrage
+//#define INFLUXDB_USE_HTTPS    // Décommenter pour du HTTPS (certificat non vérifié, LAN uniquement)
+
+// Filtrage : seuil RSSI minimum (paquets sous ce seuil = bruit, ignorés)
+#define LORA_MIN_RSSI -100
+
+// Whitelist de devices séparés par des virgules (vide = tous acceptés)
+#define DEVICE_WHITELIST ""
 
 // spécifique TTGO lora OLED pins
-// I2C OLED Display works with SSD1306 driver
 #define OLED_SDA   4
 #define OLED_SCL  15
 #define OLED_RST  16
 
 // SPI LoRa Radio
-#define LORA_SCK   5      // GPIO5  - SX1276 SCK
-#define LORA_MISO 19      // GPIO19 - SX1276 MISO
-#define LORA_MOSI 27      // GPIO27 - SX1276 MOSI
-#define LORA_CS   18      // GPIO18 - SX1276 CS
-#define LORA_RST  14      // GPIO14 - SX1276 RST
-#define LORA_IRQ  26      // GPIO26 - SX1276 IRQ (interrupt request)
+#define LORA_SCK   5
+#define LORA_MISO 19
+#define LORA_MOSI 27
+#define LORA_CS   18
+#define LORA_RST  14
+#define LORA_IRQ  26
 
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -41,12 +50,19 @@ enum STATE {
 volatile STATE state = INIT;
 volatile int receivedPacketSize = 0;
 
-// Métriques LoRa capturées à la réception (évite qu'un paquet suivant les écrase)
 int lastRssi = 0;
 float lastSnr = 0.0f;
 
 unsigned long wifiConnectStart = 0;
-#define WIFI_CONNECT_TIMEOUT 10000  // 10 secondes max
+#define WIFI_CONNECT_TIMEOUT 10000
+
+// Timers non bloquants pour tâches périodiques en WAIT
+unsigned long lastHeartbeat = 0;
+#define HEARTBEAT_INTERVAL 60000     // heartbeat broker toutes les 60s
+unsigned long lastWifiCheck = 0;
+#define WIFI_CHECK_INTERVAL 30000    // reconnexion WiFi proactive toutes les 30s
+unsigned long lastDisplayRefresh = 0;
+#define DISPLAY_REFRESH_INTERVAL 10000
 
 const char* stateToStr(STATE s) {
   switch (s) {
@@ -75,23 +91,20 @@ static void setState(STATE next) {
 //////////////////////////////////////
 #include <LoRa.h>
 
-#define LORA_BAND                                   870E6    // Hz
-#define LORA_TX_POWER                               20        // dBm
-#define LORA_BANDWIDTH                              125E3
-#define LORA_SPREADING_FACTOR                       7         // [SF7..SF12]
-#define LORA_CODINGRATE_DENOMINATOR                 5         // 4/5
-#define LORA_MAX_PACKET_SIZE                        200
+#define LORA_BAND                 870E6
+#define LORA_TX_POWER             20
+#define LORA_BANDWIDTH            125E3
+#define LORA_SPREADING_FACTOR     7
+#define LORA_CODINGRATE_DENOMINATOR 5
+#define LORA_MAX_PACKET_SIZE      200
 
 void LoRa_rxMode() {
   LoRa.disableInvertIQ();
   LoRa.receive();
 }
 
-void onTxDone() {
-  // rien à faire, on reste en réception
-}
+void onTxDone() {}
 
-// LoRa receive callback
 void onReceive(int packetSize) {
   portENTER_CRITICAL_ISR(&mux);
   receivedPacketSize = packetSize;
@@ -121,9 +134,12 @@ void initLoRa() {
 }
 
 //////////////////////////////
-// WiFi
+// WiFi + NTP
 //////////////////////////////
 #include <WiFi.h>
+
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600, 60000);  // UTC+1, refresh 60s
 
 void onWifiEvent(arduino_event_t* event) {
 #ifdef DEBUG
@@ -142,6 +158,12 @@ void onWifiEvent(arduino_event_t* event) {
     default:                                 Serial.printf("Unknown event\n"); break;
   }
 #endif
+}
+
+// Timestamp NTP en nanosecondes, 0 si pas synchronisé
+uint64_t ntpTimestampNs() {
+  if (!timeClient.isTimeSet()) return 0;
+  return (uint64_t)timeClient.getEpochTime() * 1000000000ULL;
 }
 
 //////////////////////////////
@@ -163,7 +185,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 bool displayFound = false;
 
 unsigned long lastDisplayUpdate = 0;
-#define DISPLAY_TIMEOUT 10000  // 10 secondes
+#define DISPLAY_TIMEOUT 30000  // écran allumé 30s après le dernier paquet
 
 void displayInit() {
   delay(200);
@@ -188,7 +210,6 @@ void displayInit() {
       break;
     }
   }
-
   if (!displayFound) {
     for (uint8_t addr : addresses) {
       if (display.begin(SSD1306_EXTERNALVCC, addr)) {
@@ -207,17 +228,6 @@ void displayInit() {
     display.println("ESP32 LoRa Broker");
     display.display();
     lastDisplayUpdate = millis();
-
-#ifdef OLED_TEST_MODE
-    display.setTextSize(2);
-    display.setCursor(0, 16);
-    display.println("OLED TEST");
-    display.println("Working!");
-    display.display();
-    delay(3000);
-    display.clearDisplay();
-    display.display();
-#endif
   }
 #ifdef DEBUG
   else {
@@ -226,23 +236,28 @@ void displayInit() {
 #endif
 }
 
-void displayStatus(const String& line1, const String& line2 = "", const String& line3 = "") {
+void displayStatus(const String& line1, const String& line2 = "", const String& line3 = "", const String& line4 = "") {
   if (!displayFound) return;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 0);
   display.println(line1);
-  if (line2.length() > 0) {
-    display.setCursor(0, 12);
-    display.println(line2);
-  }
-  if (line3.length() > 0) {
-    display.setCursor(0, 24);
-    display.println(line3);
-  }
+  if (line2.length() > 0) { display.setCursor(0, 12); display.println(line2); }
+  if (line3.length() > 0) { display.setCursor(0, 24); display.println(line3); }
+  if (line4.length() > 0) { display.setCursor(0, 36); display.println(line4); }
   display.display();
   lastDisplayUpdate = millis();
+}
+
+// Écran d'accueil avec infos système (appelé périodiquement en WAIT)
+void displayHome(int wifiRssi, int qCount) {
+  if (!displayFound) return;
+  String ip = WiFi.isConnected() ? WiFi.localIP().toString() : "no wifi";
+  String t = timeClient.isTimeSet() ? timeClient.getFormattedTime() : "--:--:--";
+  displayStatus("ESP32 LoRa Broker", "IP: " + ip,
+                "WiFi: " + String(wifiRssi) + "dBm Q:" + String(qCount),
+                t);
 }
 
 void displayClearAfterTimeout() {
@@ -264,23 +279,55 @@ const char* influxdb_db = INFLUXDB_DB;
 String message;
 String device = "N/A";
 
-// Document JSON partagé entre MANAGE et SEND (évite le double parsing)
 JsonDocument g_doc;
 
 bool managePacket(const String& msg, JsonDocument& outDoc);
-String buildLineProtocol(JsonDocument& doc, int rssi, float snr);
+String buildLineProtocol(JsonDocument& doc, int rssi, float snr, uint64_t tsNs);
+String buildHeartbeat(uint64_t tsNs);
 bool postInfluxDB(const String& line);
 
-// Ring buffer de lignes line protocol en attente de renvoi
+// Ring buffer persistant (LittleFS) de lignes line protocol en attente
 #define QUEUE_SIZE 10
 #define QUEUE_MAX_RETRIES 3
-#define QUEUE_RETRY_DELAY 5000  // ms entre deux tentatives
+#define QUEUE_RETRY_DELAY 5000
+#define QUEUE_FILE "/queue.txt"
 
 String queue[QUEUE_SIZE];
 int queueRetries[QUEUE_SIZE];
-int queueHead = 0;   // index du plus ancien
+int queueHead = 0;
 int queueCount = 0;
 unsigned long queueNextRetry = 0;
+
+void queueSave() {
+  File f = LittleFS.open(QUEUE_FILE, "w");
+  if (!f) return;
+  for (int i = 0; i < queueCount; i++) {
+    int idx = (queueHead + i) % QUEUE_SIZE;
+    f.println(queue[idx]);
+  }
+  f.close();
+}
+
+void queueLoad() {
+  if (!LittleFS.exists(QUEUE_FILE)) return;
+  File f = LittleFS.open(QUEUE_FILE, "r");
+  if (!f) return;
+  queueCount = 0;
+  queueHead = 0;
+  while (f.available() && queueCount < QUEUE_SIZE) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() > 0) {
+      queue[queueCount] = line;
+      queueRetries[queueCount] = 0;
+      queueCount++;
+    }
+  }
+  f.close();
+#ifdef DEBUG
+  Serial.printf("Queue rechargée: %d paquet(s)\n", queueCount);
+#endif
+}
 
 bool queuePush(const String& line) {
   if (queueCount >= QUEUE_SIZE) {
@@ -293,19 +340,24 @@ bool queuePush(const String& line) {
   queue[tail] = line;
   queueRetries[tail] = 0;
   queueCount++;
+  queueSave();
   return true;
 }
 
-// Retente le plus ancien paquet de la queue. Retourne true si la queue est vide.
+void queuePop() {
+  queueHead = (queueHead + 1) % QUEUE_SIZE;
+  queueCount--;
+  queueNextRetry = 0;
+  queueSave();
+}
+
 bool queueProcess() {
   if (queueCount == 0) return true;
   if (WiFi.status() != WL_CONNECTED) return false;
   if (millis() < queueNextRetry) return false;
 
   if (postInfluxDB(queue[queueHead])) {
-    queueHead = (queueHead + 1) % QUEUE_SIZE;
-    queueCount--;
-    queueNextRetry = 0;
+    queuePop();
     return queueCount == 0;
   }
 
@@ -314,16 +366,14 @@ bool queueProcess() {
 #ifdef DEBUG
     Serial.println("Paquet abandonné après 3 retries");
 #endif
-    queueHead = (queueHead + 1) % QUEUE_SIZE;
-    queueCount--;
-    queueNextRetry = 0;
+    queuePop();
   } else {
     queueNextRetry = millis() + QUEUE_RETRY_DELAY;
   }
   return false;
 }
 
-// Échappe une valeur pour le line protocol InfluxDB (tags et measurement)
+// Échappement line protocol
 String escapeTag(const String& s) {
   String r = s;
   r.replace(" ", "\\ ");
@@ -332,12 +382,27 @@ String escapeTag(const String& s) {
   return r;
 }
 
-// Échappe une string field pour le line protocol InfluxDB
 String escapeFieldString(const String& s) {
   String r = s;
   r.replace("\\", "\\\\");
   r.replace("\"", "\\\"");
   return r;
+}
+
+// Whitelist : true si le device est autorisé
+bool isDeviceAllowed(const String& dev) {
+  if (strlen(DEVICE_WHITELIST) == 0) return true;
+  String wl = DEVICE_WHITELIST;
+  int start = 0;
+  while (start <= (int)wl.length()) {
+    int comma = wl.indexOf(',', start);
+    String item = (comma < 0) ? wl.substring(start) : wl.substring(start, comma);
+    item.trim();
+    if (item == dev) return true;
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return false;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -349,18 +414,26 @@ void setup() {
   Serial.begin(115200);
 #endif
 
-  // Watchdog 30 secondes
   esp_task_wdt_init(30, true);
   esp_task_wdt_add(NULL);
 
   displayInit();
 
-  // WiFi init
+  // LittleFS pour la persistance de la queue
+  if (!LittleFS.begin(true)) {
+    Serial.println("LittleFS mount failed");
+  }
+  queueLoad();
+
+  // WiFi
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);  // évite les déconnexions silencieuses en idle
+  WiFi.setSleep(false);
   WiFi.begin(AP_NAME, AP_PASSRHRASE);
   WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+  // NTP
+  timeClient.begin();
 
   initLoRa();
 
@@ -383,15 +456,45 @@ void loop() {
     break;
 
   case ERROR:
-    // Non bloquant : on affiche et on retourne immédiatement en WAIT
     displayStatus("ERROR", device);
     setState(WAIT);
     break;
 
-  case WAIT:
+  case WAIT: {
+    unsigned long now = millis();
+
+    // Rafraîchit l'écran d'accueil périodiquement
+    if (now - lastDisplayRefresh > DISPLAY_REFRESH_INTERVAL) {
+      lastDisplayRefresh = now;
+      displayHome(WiFi.RSSI(), queueCount);
+    }
     displayClearAfterTimeout();
-    queueProcess();  // réessaie les paquets en attente si WiFi OK
+
+    // NTP update (non bloquant)
+    timeClient.update();
+
+    // Reconnexion WiFi proactive
+    if (WiFi.status() != WL_CONNECTED && now - lastWifiCheck > WIFI_CHECK_INTERVAL) {
+      lastWifiCheck = now;
+#ifdef DEBUG
+      Serial.println("WiFi proactive: reconnexion...");
+#endif
+      WiFi.begin(AP_NAME, AP_PASSRHRASE);
+    }
+
+    // Heartbeat broker vers InfluxDB
+    if (WiFi.status() == WL_CONNECTED && now - lastHeartbeat > HEARTBEAT_INTERVAL) {
+      lastHeartbeat = now;
+      String hb = buildHeartbeat(ntpTimestampNs());
+      if (!hb.isEmpty() && !postInfluxDB(hb)) {
+        queuePush(hb);
+      }
+    }
+
+    // Réessaie les paquets en attente
+    queueProcess();
     break;
+  }
 
   case RECEIVING: {
     int packetSize = receivedPacketSize;
@@ -402,9 +505,18 @@ void loop() {
       break;
     }
 
-    // Capture RSSI/SNR maintenant, avant qu'un autre paquet ne les écrase
     lastRssi = LoRa.packetRssi();
     lastSnr = LoRa.packetSnr();
+
+    // Filtre RSSI : ignore les paquets trop faibles
+    if (lastRssi < LORA_MIN_RSSI) {
+#ifdef DEBUG
+      Serial.printf("Paquet ignoré, RSSI %d < %d\n", lastRssi, LORA_MIN_RSSI);
+#endif
+      LoRa.flush();
+      setState(WAIT);
+      break;
+    }
 
     message.reserve(packetSize);
     message = "";
@@ -444,7 +556,14 @@ void loop() {
   case MANAGE: {
     g_doc.clear();
     if (managePacket(message, g_doc)) {
-      setState(SEND);
+      if (!isDeviceAllowed(device)) {
+#ifdef DEBUG
+        Serial.printf("Device '%s' non autorisé, ignoré\n", device.c_str());
+#endif
+        setState(WAIT);
+      } else {
+        setState(SEND);
+      }
     } else {
       device = "MSG Err";
       setState(ERROR);
@@ -459,8 +578,7 @@ void loop() {
 #ifdef DEBUG
       Serial.println("WiFi connect timeout");
 #endif
-      // On met le paquet en queue et on retentera plus tard
-      String line = buildLineProtocol(g_doc, lastRssi, lastSnr);
+      String line = buildLineProtocol(g_doc, lastRssi, lastSnr, ntpTimestampNs());
       if (!line.isEmpty()) queuePush(line);
       setState(WAIT);
     }
@@ -476,13 +594,12 @@ void loop() {
       break;
     }
 
-    String line = buildLineProtocol(g_doc, lastRssi, lastSnr);
+    String line = buildLineProtocol(g_doc, lastRssi, lastSnr, ntpTimestampNs());
     if (line.isEmpty()) {
       setState(ERROR);
     } else if (postInfluxDB(line)) {
       setState(WAIT);
     } else {
-      // Échec d'envoi : on garde le paquet pour réessayer
       queuePush(line);
       setState(WAIT);
     }
@@ -537,7 +654,13 @@ bool managePacket(const String& msg, JsonDocument& outDoc) {
 // InfluxDB3 line protocol
 /////////////////////////////////
 
-String buildLineProtocol(JsonDocument& doc, int rssi, float snr) {
+// Ajoute le timestamp NTP en ns à la fin de la ligne si tsNs > 0
+static String withTimestamp(const String& line, uint64_t tsNs) {
+  if (tsNs == 0) return line;
+  return line + " " + String((unsigned long long)tsNs);
+}
+
+String buildLineProtocol(JsonDocument& doc, int rssi, float snr, uint64_t tsNs) {
   const char* dev = doc["device"];
   if (dev) device = dev;
 
@@ -556,7 +679,6 @@ String buildLineProtocol(JsonDocument& doc, int rssi, float snr) {
     firstField = false;
 
     if (p.value().is<const char*>()) {
-      // Si la string est numérique, l'envoyer en float (le schéma InfluxDB attend float)
       const char* s = p.value().as<const char*>();
       char* endPtr = nullptr;
       float f = strtof(s, &endPtr);
@@ -570,23 +692,31 @@ String buildLineProtocol(JsonDocument& doc, int rssi, float snr) {
       influxData += String(key) + "=" + (p.value().as<bool>() ? "true" : "false");
     }
     else if (p.value().is<int>() || p.value().is<float>()) {
-      // Toujours envoyer en float : le schéma InfluxDB a été créé avec des float
+      // Toujours en float : le schéma InfluxDB a été créé avec des float
       influxData += String(key) + "=" + String(p.value().as<float>(), 4);
     }
-    // les autres types (null, array, object) sont ignorés
   }
 
-  if (firstField) return "";  // aucun champ valide
+  if (firstField) return "";
 
-  // Métriques LoRa capturées à la réception
   influxData += ",rssi=" + String(rssi) + "i";
   influxData += ",snr=" + String(snr, 2);
 
-  return influxData;
+  return withTimestamp(influxData, tsNs);
+}
+
+// Heartbeat du broker lui-même
+String buildHeartbeat(uint64_t tsNs) {
+  String line = "broker,device_id=ESP32_BROKER"
+                " wifi_rssi=" + String(WiFi.RSSI()) + "i" +
+                ",queue_depth=" + String(queueCount) + "i" +
+                ",free_heap=" + String(ESP.getFreeHeap()) + "i" +
+                ",uptime_s=" + String(millis() / 1000) + "i";
+  return withTimestamp(line, tsNs);
 }
 
 /////////////////////////////////
-// POST HTTP vers InfluxDB3
+// POST HTTP(S) vers InfluxDB3
 /////////////////////////////////
 
 bool postInfluxDB(const String& line) {
@@ -596,11 +726,21 @@ bool postInfluxDB(const String& line) {
   Serial.println(line);
 #endif
 
+#ifdef INFLUXDB_USE_HTTPS
+  #include <WiFiClientSecure.h>
+  WiFiClientSecure client;
+  client.setInsecure();  // LAN uniquement, certificat non vérifié
+  String url = "https://" + String(influxdb_server) + ":" + String(influxdb_port) +
+               "/api/v3/write_lp?db=" + String(influxdb_db);
+  HTTPClient http;
+  http.begin(client, url);
+#else
   String url = "http://" + String(influxdb_server) + ":" + String(influxdb_port) +
                "/api/v3/write_lp?db=" + String(influxdb_db);
-
   HTTPClient http;
   http.begin(url);
+#endif
+
   http.addHeader("Authorization", "Bearer " + String(influxdb_token));
   http.addHeader("Content-Type", "text/plain");
   http.setTimeout(10000);
