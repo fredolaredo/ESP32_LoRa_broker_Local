@@ -5,7 +5,7 @@
 #include <time.h>
 #include <HTTPClient.h>
 #include <esp_task_wdt.h>
-#include <LittleFS.h>
+#include <SPIFFS.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
 
@@ -286,7 +286,7 @@ String buildLineProtocol(JsonDocument& doc, int rssi, float snr, uint64_t tsNs);
 String buildHeartbeat(uint64_t tsNs);
 bool postInfluxDB(const String& line);
 
-// Ring buffer persistant (LittleFS) de lignes line protocol en attente
+// Ring buffer persistant (SPIFFS) de lignes line protocol en attente
 #define QUEUE_SIZE 10
 #define QUEUE_MAX_RETRIES 3
 #define QUEUE_RETRY_DELAY 5000
@@ -299,7 +299,7 @@ int queueCount = 0;
 unsigned long queueNextRetry = 0;
 
 void queueSave() {
-  File f = LittleFS.open(QUEUE_FILE, "w");
+  File f = SPIFFS.open(QUEUE_FILE, "w");
   if (!f) return;
   for (int i = 0; i < queueCount; i++) {
     int idx = (queueHead + i) % QUEUE_SIZE;
@@ -309,8 +309,8 @@ void queueSave() {
 }
 
 void queueLoad() {
-  if (!LittleFS.exists(QUEUE_FILE)) return;
-  File f = LittleFS.open(QUEUE_FILE, "r");
+  if (!SPIFFS.exists(QUEUE_FILE)) return;
+  File f = SPIFFS.open(QUEUE_FILE, "r");
   if (!f) return;
   queueCount = 0;
   queueHead = 0;
@@ -419,9 +419,9 @@ void setup() {
 
   displayInit();
 
-  // LittleFS pour la persistance de la queue
-  if (!LittleFS.begin(true)) {
-    Serial.println("LittleFS mount failed");
+  // SPIFFS pour la persistance de la queue
+  if (!SPIFFS.begin(true)) {
+    Serial.println("SPIFFS mount failed");
   }
   queueLoad();
 
@@ -470,8 +470,10 @@ void loop() {
     }
     displayClearAfterTimeout();
 
-    // NTP update (non bloquant)
-    timeClient.update();
+    // NTP update (non bloquant, seulement si WiFi OK pour éviter l'erreur DNS au boot)
+    if (WiFi.status() == WL_CONNECTED) {
+      timeClient.update();
+    }
 
     // Reconnexion WiFi proactive
     if (WiFi.status() != WL_CONNECTED && now - lastWifiCheck > WIFI_CHECK_INTERVAL) {
