@@ -569,7 +569,15 @@ bool sendInfluxDB3(JsonDocument& doc) {
     firstField = false;
 
     if (p.value().is<const char*>()) {
-      influxData += String(key) + "=\"" + escapeFieldString(p.value().as<const char*>()) + "\"";
+      // Si la string est numérique, l'envoyer en float (le schéma InfluxDB attend float)
+      const char* s = p.value().as<const char*>();
+      char* endPtr = nullptr;
+      float f = strtof(s, &endPtr);
+      if (endPtr != s && *endPtr == '\0') {
+        influxData += String(key) + "=" + String(f, 4);
+      } else {
+        influxData += String(key) + "=\"" + escapeFieldString(s) + "\"";
+      }
     }
     else if (p.value().is<bool>()) {
       influxData += String(key) + "=" + (p.value().as<bool>() ? "true" : "false");
