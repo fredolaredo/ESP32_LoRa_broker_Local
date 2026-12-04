@@ -31,39 +31,43 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 enum STATE {
   INIT,
   WAIT,
-  WAKEUP,
   RECEIVING,
   MANAGE,
   WIFI_CONNECT,
   SEND,
-  BROKER,
-  DATA,
-  SLEEP,
   ERROR
 };
 
 volatile STATE state = INIT;
-volatile STATE prevState;
-volatile int receivedPacketSize = 0;  // Store packet size from interrupt
+volatile int receivedPacketSize = 0;
+
+// Métriques LoRa capturées à la réception (évite qu'un paquet suivant les écrase)
+int lastRssi = 0;
+float lastSnr = 0.0f;
 
 unsigned long wifiConnectStart = 0;
 #define WIFI_CONNECT_TIMEOUT 10000  // 10 secondes max
 
-void stateToStr(char *text){
-  switch(state) {
-    case INIT:         strcpy(text, "INIT"); break;
-    case WAIT:         strcpy(text, "WAIT"); break;
-    case WAKEUP:       strcpy(text, "WAKEUP"); break;
-    case RECEIVING:    strcpy(text, "RECEIVING"); break;
-    case MANAGE:       strcpy(text, "MANAGE"); break;
-    case WIFI_CONNECT: strcpy(text, "WIFI_CONNECT"); break;
-    case SEND:         strcpy(text, "SEND"); break;
-    case BROKER:       strcpy(text, "BROKER"); break;
-    case DATA:         strcpy(text, "DATA"); break;
-    case SLEEP:        strcpy(text, "SLEEP"); break;
-    case ERROR:        strcpy(text, "ERROR"); break;
-    default:           strcpy(text, "UNKNOWN"); break;
+const char* stateToStr(STATE s) {
+  switch (s) {
+    case INIT:         return "INIT";
+    case WAIT:         return "WAIT";
+    case RECEIVING:    return "RECEIVING";
+    case MANAGE:       return "MANAGE";
+    case WIFI_CONNECT: return "WIFI_CONNECT";
+    case SEND:         return "SEND";
+    case ERROR:        return "ERROR";
+    default:           return "UNKNOWN";
   }
+}
+
+static void setState(STATE next) {
+#ifdef DEBUG
+  if (next != state) {
+    Serial.printf("[state] %s -> %s\n", stateToStr(state), stateToStr(next));
+  }
+#endif
+  state = next;
 }
 
 //////////////////////////////////////
@@ -78,11 +82,9 @@ void stateToStr(char *text){
 #define LORA_CODINGRATE_DENOMINATOR                 5         // 4/5
 #define LORA_MAX_PACKET_SIZE                        200
 
-const uint8_t LoRa_buffer_size = 128;
-
-void LoRa_rxMode(){
-  LoRa.disableInvertIQ();               // normal mode
-  LoRa.receive();                       // set receive mode
+void LoRa_rxMode() {
+  LoRa.disableInvertIQ();
+  LoRa.receive();
 }
 
 void onTxDone() {
@@ -97,7 +99,7 @@ void onReceive(int packetSize) {
   portEXIT_CRITICAL_ISR(&mux);
 }
 
-void initLoRa(){
+void initLoRa() {
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
   LoRa.setPins(LORA_CS, LORA_RST, LORA_IRQ);
 
@@ -122,9 +124,6 @@ void initLoRa(){
 // WiFi
 //////////////////////////////
 #include <WiFi.h>
-#include <WiFiClient.h>
-
-WiFiClient wifiClient;
 
 void onWifiEvent(arduino_event_t* event) {
 #ifdef DEBUG
@@ -167,7 +166,7 @@ unsigned long lastDisplayUpdate = 0;
 #define DISPLAY_TIMEOUT 10000  // 10 secondes
 
 void displayInit() {
-  delay(200);  // laisse le temps à l'alim de se stabiliser
+  delay(200);
 
   pinMode(OLED_RST, OUTPUT);
   digitalWrite(OLED_RST, HIGH);
@@ -185,13 +184,12 @@ void displayInit() {
     if (display.begin(SSD1306_SWITCHCAPVCC, addr)) {
       displayFound = true;
       display.ssd1306_command(SSD1306_SETCONTRAST);
-      display.ssd1306_command(0xFF);  // luminosité max
+      display.ssd1306_command(0xFF);
       break;
     }
   }
 
   if (!displayFound) {
-    // tentative avec alimentation externe
     for (uint8_t addr : addresses) {
       if (display.begin(SSD1306_EXTERNALVCC, addr)) {
         displayFound = true;
@@ -270,61 +268,59 @@ String device = "N/A";
 JsonDocument g_doc;
 
 bool managePacket(const String& msg, JsonDocument& outDoc);
-bool sendInfluxDB3(JsonDocument& doc);
+String buildLineProtocol(JsonDocument& doc, int rssi, float snr);
+bool postInfluxDB(const String& line);
 
-//////////////////////////////
-// Interrupts / Sleep
-//////////////////////////////
-#include <esp_sleep.h>
-#define uS_TO_S_FACTOR 1000000ULL
-#define BUTTON_PIN 12
+// Ring buffer de lignes line protocol en attente de renvoi
+#define QUEUE_SIZE 10
+#define QUEUE_MAX_RETRIES 3
+#define QUEUE_RETRY_DELAY 5000  // ms entre deux tentatives
 
-struct Button {
-  const uint8_t PIN;
-  uint32_t numberKeyPresses;
-  bool pressed;
-};
+String queue[QUEUE_SIZE];
+int queueRetries[QUEUE_SIZE];
+int queueHead = 0;   // index du plus ancien
+int queueCount = 0;
+unsigned long queueNextRetry = 0;
 
-Button button1 = {BUTTON_PIN, 0, false};
-
-void IRAM_ATTR isr(void* arg) {
-  Button* s = static_cast<Button*>(arg);
-  s->numberKeyPresses += 1;
-  s->pressed = true;
-  state = SEND;
-}
-
-#define TIME_TO_SEND_BROKER_DATA 60
-
-void IRAM_ATTR onBrokerTimer() {
-  portENTER_CRITICAL_ISR(&mux);
-  prevState = state;
-  state = BROKER;
-  portEXIT_CRITICAL_ISR(&mux);
-}
-
-#define TIME_TO_COLLECT_DATA 9 * 5
-
-void IRAM_ATTR onDataTimer() {
-  portENTER_CRITICAL_ISR(&mux);
-  prevState = state;
-  state = DATA;
-  portEXIT_CRITICAL_ISR(&mux);
-}
-
-void print_wakeup_reason(){
+bool queuePush(const String& line) {
+  if (queueCount >= QUEUE_SIZE) {
 #ifdef DEBUG
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-  switch(wakeup_reason) {
-    case ESP_SLEEP_WAKEUP_EXT0:      Serial.println("Wakeup: external signal RTC_IO"); break;
-    case ESP_SLEEP_WAKEUP_EXT1:      Serial.println("Wakeup: external signal RTC_CNTL"); break;
-    case ESP_SLEEP_WAKEUP_TIMER:     Serial.println("Wakeup: timer"); break;
-    case ESP_SLEEP_WAKEUP_TOUCHPAD:  Serial.println("Wakeup: touchpad"); break;
-    case ESP_SLEEP_WAKEUP_ULP:       Serial.println("Wakeup: ULP program"); break;
-    case ESP_SLEEP_WAKEUP_UNDEFINED: Serial.println("Wakeup: undefined"); break;
-    default:                         Serial.println("Wakeup: not from deep sleep"); break;
-  }
+    Serial.println("Queue pleine, paquet perdu");
 #endif
+    return false;
+  }
+  int tail = (queueHead + queueCount) % QUEUE_SIZE;
+  queue[tail] = line;
+  queueRetries[tail] = 0;
+  queueCount++;
+  return true;
+}
+
+// Retente le plus ancien paquet de la queue. Retourne true si la queue est vide.
+bool queueProcess() {
+  if (queueCount == 0) return true;
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (millis() < queueNextRetry) return false;
+
+  if (postInfluxDB(queue[queueHead])) {
+    queueHead = (queueHead + 1) % QUEUE_SIZE;
+    queueCount--;
+    queueNextRetry = 0;
+    return queueCount == 0;
+  }
+
+  queueRetries[queueHead]++;
+  if (queueRetries[queueHead] >= QUEUE_MAX_RETRIES) {
+#ifdef DEBUG
+    Serial.println("Paquet abandonné après 3 retries");
+#endif
+    queueHead = (queueHead + 1) % QUEUE_SIZE;
+    queueCount--;
+    queueNextRetry = 0;
+  } else {
+    queueNextRetry = millis() + QUEUE_RETRY_DELAY;
+  }
+  return false;
 }
 
 // Échappe une valeur pour le line protocol InfluxDB (tags et measurement)
@@ -359,10 +355,9 @@ void setup() {
 
   displayInit();
 
-  print_wakeup_reason();
-
   // WiFi init
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // évite les déconnexions silencieuses en idle
   WiFi.begin(AP_NAME, AP_PASSRHRASE);
   WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent(onWifiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
@@ -384,17 +379,18 @@ void loop() {
   switch (state) {
 
   case INIT:
-    state = WAIT;
+    setState(WAIT);
     break;
 
   case ERROR:
+    // Non bloquant : on affiche et on retourne immédiatement en WAIT
     displayStatus("ERROR", device);
-    delay(5000);
-    state = WAIT;
+    setState(WAIT);
     break;
 
   case WAIT:
     displayClearAfterTimeout();
+    queueProcess();  // réessaie les paquets en attente si WiFi OK
     break;
 
   case RECEIVING: {
@@ -402,9 +398,13 @@ void loop() {
     receivedPacketSize = 0;
 
     if (packetSize <= 0 || packetSize > LORA_MAX_PACKET_SIZE) {
-      state = WAIT;
+      setState(WAIT);
       break;
     }
+
+    // Capture RSSI/SNR maintenant, avant qu'un autre paquet ne les écrase
+    lastRssi = LoRa.packetRssi();
+    lastSnr = LoRa.packetSnr();
 
     message.reserve(packetSize);
     message = "";
@@ -416,22 +416,22 @@ void loop() {
         Serial.println("Message too long !");
 #endif
         LoRa.flush();
-        state = ERROR;
+        setState(ERROR);
         break;
       }
     }
 
     if (state == RECEIVING) {
-      state = MANAGE;
+      setState(MANAGE);
     }
 
 #ifdef DEBUG
     Serial.print("Received packet, size: ");
     Serial.print(packetSize);
     Serial.print(", RSSI: ");
-    Serial.print(LoRa.packetRssi());
+    Serial.print(lastRssi);
     Serial.print(", SNR: ");
-    Serial.print(LoRa.packetSnr());
+    Serial.print(lastSnr);
     Serial.println(" dB");
     Serial.print("Message: ");
     Serial.println(message);
@@ -444,22 +444,25 @@ void loop() {
   case MANAGE: {
     g_doc.clear();
     if (managePacket(message, g_doc)) {
-      state = SEND;
+      setState(SEND);
     } else {
       device = "MSG Err";
-      state = ERROR;
+      setState(ERROR);
     }
     break;
   }
 
   case WIFI_CONNECT:
     if (WiFi.status() == WL_CONNECTED) {
-      state = SEND;
+      setState(SEND);
     } else if (millis() - wifiConnectStart > WIFI_CONNECT_TIMEOUT) {
 #ifdef DEBUG
       Serial.println("WiFi connect timeout");
 #endif
-      state = ERROR;
+      // On met le paquet en queue et on retentera plus tard
+      String line = buildLineProtocol(g_doc, lastRssi, lastSnr);
+      if (!line.isEmpty()) queuePush(line);
+      setState(WAIT);
     }
     break;
 
@@ -469,41 +472,28 @@ void loop() {
         WiFi.begin(AP_NAME, AP_PASSRHRASE);
       }
       wifiConnectStart = millis();
-      state = WIFI_CONNECT;
+      setState(WIFI_CONNECT);
       break;
     }
 
-    if (!sendInfluxDB3(g_doc)) {
-      state = ERROR;
+    String line = buildLineProtocol(g_doc, lastRssi, lastSnr);
+    if (line.isEmpty()) {
+      setState(ERROR);
+    } else if (postInfluxDB(line)) {
+      setState(WAIT);
     } else {
-      state = WAIT;
+      // Échec d'envoi : on garde le paquet pour réessayer
+      queuePush(line);
+      setState(WAIT);
     }
     break;
   }
-
-  case BROKER:
-    state = WAIT;
-    break;
-
-  case DATA:
-    state = prevState;
-    break;
-
-  case SLEEP:
-    Serial.flush();
-    LoRa.end();
-    // Réveil par bouton (GPIO12) ou par timer
-    esp_sleep_enable_ext0_wakeup(GPIO_NUM_12, 1);
-    esp_sleep_enable_timer_wakeup(TIME_TO_SEND_BROKER_DATA * uS_TO_S_FACTOR);
-    esp_deep_sleep_start();
-    // jamais atteint
-    break;
 
   default:
 #ifdef DEBUG
     Serial.println("State unknown !");
 #endif
-    state = WAIT;
+    setState(WAIT);
     break;
   }
 }
@@ -515,7 +505,7 @@ void loop() {
 bool managePacket(const String& msg, JsonDocument& outDoc) {
 #ifdef DEBUG
   Serial.println("--> Manage Packet");
-  Serial.printf("RSSI: %d SNR: %.2f\n", LoRa.packetRssi(), LoRa.packetSnr());
+  Serial.printf("RSSI: %d SNR: %.2f\n", lastRssi, lastSnr);
 #endif
 
   DeserializationError err = deserializeJson(outDoc, msg);
@@ -544,22 +534,19 @@ bool managePacket(const String& msg, JsonDocument& outDoc) {
 }
 
 /////////////////////////////////
-// Send data to InfluxDB3
+// InfluxDB3 line protocol
 /////////////////////////////////
 
-bool sendInfluxDB3(JsonDocument& doc) {
-#ifdef DEBUG
-  Serial.println("--> Send to InfluxDB3");
-#endif
-
+String buildLineProtocol(JsonDocument& doc, int rssi, float snr) {
   const char* dev = doc["device"];
   if (dev) device = dev;
 
-  // Construction du line protocol InfluxDB
+  JsonObject obj = doc.as<JsonObject>();
+  if (obj.isNull()) return "";
+
   String influxData = "home,device_id=" + escapeTag(device);
   bool firstField = true;
 
-  JsonObject obj = doc.as<JsonObject>();
   for (JsonPair p : obj) {
     const char* key = p.key().c_str();
     if (strcmp(key, "device") == 0) continue;
@@ -584,25 +571,33 @@ bool sendInfluxDB3(JsonDocument& doc) {
     }
     else if (p.value().is<int>() || p.value().is<float>()) {
       // Toujours envoyer en float : le schéma InfluxDB a été créé avec des float
-      // (un champ ne peut pas changer de type, sinon erreur 400 "invalid column type")
       influxData += String(key) + "=" + String(p.value().as<float>(), 4);
     }
     // les autres types (null, array, object) sont ignorés
   }
 
-  // Métriques LoRa
-  influxData += ",rssi=" + String(LoRa.packetRssi()) + "i";
-  influxData += ",snr=" + String(LoRa.packetSnr(), 2);
+  if (firstField) return "";  // aucun champ valide
+
+  // Métriques LoRa capturées à la réception
+  influxData += ",rssi=" + String(rssi) + "i";
+  influxData += ",snr=" + String(snr, 2);
+
+  return influxData;
+}
+
+/////////////////////////////////
+// POST HTTP vers InfluxDB3
+/////////////////////////////////
+
+bool postInfluxDB(const String& line) {
+#ifdef DEBUG
+  Serial.println("--> Send to InfluxDB3");
+  Serial.print("InfluxDB3 data: ");
+  Serial.println(line);
+#endif
 
   String url = "http://" + String(influxdb_server) + ":" + String(influxdb_port) +
                "/api/v3/write_lp?db=" + String(influxdb_db);
-
-#ifdef DEBUG
-  Serial.print("InfluxDB3 data: ");
-  Serial.println(influxData);
-  Serial.print("InfluxDB3 URL: ");
-  Serial.println(url);
-#endif
 
   HTTPClient http;
   http.begin(url);
@@ -610,31 +605,23 @@ bool sendInfluxDB3(JsonDocument& doc) {
   http.addHeader("Content-Type", "text/plain");
   http.setTimeout(10000);
 
-  int httpResponseCode = http.POST(influxData);
-  bool retval = true;
+  int httpResponseCode = http.POST(line);
+  bool retval = (httpResponseCode == 204);
 
-  if (httpResponseCode > 0) {
 #ifdef DEBUG
+  if (httpResponseCode > 0) {
     Serial.printf("InfluxDB3 HTTP Response: %d\n", httpResponseCode);
     if (httpResponseCode != 204) {
-      String respBody = http.getString();
       Serial.print("InfluxDB3 error body: ");
-      Serial.println(respBody);
+      Serial.println(http.getString());
     }
-#endif
-    if (httpResponseCode != 204) retval = false;
   } else {
-#ifdef DEBUG
     Serial.printf("InfluxDB3 POST failed: %s\n", http.errorToString(httpResponseCode).c_str());
-#endif
-    retval = false;
   }
-
-  http.end();
-
-#ifdef DEBUG
   Serial.print("--> Send to InfluxDB3 End: ");
   Serial.println(retval ? "OK" : "FAILED");
 #endif
+
+  http.end();
   return retval;
 }
