@@ -5,3 +5,6 @@
 .vscode/ipch
 include/credentials/credentials.h
 workspace.code-workspace
+# secrets
+include/credentials/credentials.h
+*.env
