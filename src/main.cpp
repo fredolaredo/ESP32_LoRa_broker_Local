@@ -574,11 +574,9 @@ bool sendInfluxDB3(JsonDocument& doc) {
     else if (p.value().is<bool>()) {
       influxData += String(key) + "=" + (p.value().as<bool>() ? "true" : "false");
     }
-    else if (p.value().is<int>()) {
-      // tester int AVANT float : en ArduinoJson 7, is<float>() est vrai pour les entiers
-      influxData += String(key) + "=" + String(p.value().as<int>()) + "i";
-    }
-    else if (p.value().is<float>()) {
+    else if (p.value().is<int>() || p.value().is<float>()) {
+      // Toujours envoyer en float : le schéma InfluxDB a été créé avec des float
+      // (un champ ne peut pas changer de type, sinon erreur 400 "invalid column type")
       influxData += String(key) + "=" + String(p.value().as<float>(), 4);
     }
     // les autres types (null, array, object) sont ignorés
